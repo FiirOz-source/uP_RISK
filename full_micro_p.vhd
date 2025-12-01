@@ -68,9 +68,15 @@ architecture Behavioral of full_micro_p is
   signal Mem_RE: std_logic_vector(23 downto 0) := (others => '0');
   
   signal address: std_logic_vector(3 downto 0) := (others => '0');
-  
-  signal nop: std_logic_vector(1 downto 0) :=(others => '0');
-  
+
+  -- Hazard detection signals
+  signal hazard   : std_logic := '0';
+  signal stall    : std_logic := '0';
+  signal op_EX    : std_logic_vector(7 downto 0) := (others => '0');  -- opcode in DI_EX
+  signal op_ID    : std_logic_vector(7 downto 0) := (others => '0');  -- opcode from IF/ID (LI_DI_op_temp)
+  signal dest_EX  : std_logic_vector(3 downto 0) := (others => '0');  -- destination reg in DI_EX
+  signal srcA_ID  : std_logic_vector(3 downto 0) := (others => '0');  -- A addr in LI_DI
+  signal srcB_ID  : std_logic_vector(3 downto 0) := (others => '0');  -- B addr in LI_DI
   
   signal LED_out: std_logic_vector(6 downto 0) := "1111000";
   signal Anode_Activate: std_logic_vector(3 downto 0) := "0100";-- logique inverse
@@ -133,22 +139,56 @@ begin
         OUTP => OUTP_mem
         );
  
-  --incrementation IP
-    
+  -- Hazard signals wiring (concurrent assignments)
+  -- op_EX = opcode currently in DI_EX (instruction in EX stage)
+  op_EX   <= DI_EX(15 downto 8);
+  -- op_ID = opcode fetched (IF/ID stage), before being possibly converted to NOP by stall
+  op_ID   <= LI_DI_op_temp;
+  -- dest_EX: destination register index of instruction in EX stage
+  -- (DI_EX lower nibble assumed to be destination reg; consistent with pipeline assignments)
+  dest_EX <= DI_EX(3 downto 0);
+  -- src addresses from IF/ID (LI_DI) used to read regfile in stage 2
+  srcA_ID <= LI_DI(19 downto 16);
+  srcB_ID <= LI_DI(27 downto 24);
+
+  -- RAW hazard detection (conservative, matches BE opcodes)
+  -- Producer opcodes (those that write a register): 0x01,0x02,0x03,0x14,0x15,0x16,0x17,0x05,0x06,0x07
+  -- Consumer that read both A and B: 0x01,0x02,0x03,0x14,0x15,0x16
+  -- Consumer that read only A: 0x17 (NOT), 0x05 (COP)
+  -- Consumer STORE (0x08) reads B (source register)
+  hazard <= '1' when
+    (
+      (op_EX = x"01" or op_EX = x"02" or op_EX = x"03" or op_EX = x"14" or op_EX = x"15" or op_EX = x"16" or op_EX = x"17" or op_EX = x"05" or op_EX = x"06" or op_EX = x"07")
+      and
+      (
+        ( (op_ID = x"01" or op_ID = x"02" or op_ID = x"03" or op_ID = x"14" or op_ID = x"15" or op_ID = x"16")
+          and (dest_EX = srcA_ID or dest_EX = srcB_ID)
+        )
+        or
+        ( (op_ID = x"17" or op_ID = x"05") and (dest_EX = srcA_ID) )
+        or
+        ( (op_ID = x"08") and (dest_EX = srcB_ID) )
+      )
+    )
+  else '0';
+
+  stall <= hazard; -- stall the fetch when hazard detected
+
+  --incrementation IP (now controlled by stall)
     process(CLK) is
     begin
     if rising_edge(CLK) then
-        nop <= nop+1;
         if RST_n = '0' then
             IP <= (others => '0');
-            nop <= "00";
         else
-            if nop = "00" then
+            if stall = '0' then
                 IP <= IP + 1;
+            else
+                -- when stalled, IP does not increment (inserting NOP into pipeline)
+                IP <= IP;
             end if;
         end if;
-        end if;
-
+    end if;
     end process;
     
     process(CLK) is
@@ -184,7 +224,7 @@ begin
         end if;
         
         
-        end if;
+    end if;
     end process;
     
     --7-segment
@@ -322,7 +362,9 @@ begin
     LC3 <= '0' when (EX_Mem(15 downto 8) = x"08") else '1';
     
     MUX <= EX_Mem(23 downto 16) when (EX_Mem(15 downto 8) = x"07") else EX_Mem(7 downto 0);
-    LI_DI(15 downto 8) <= LI_DI_op_temp when (nop= "00") else "00000000";
+
+    -- Insert NOP when stall = '1' by forcing opcode field in LI_DI to 0x00
+    LI_DI(15 downto 8) <= LI_DI_op_temp when (stall = '0') else x"00";
     INST<= LI_DI_op_temp;
         
     QA<=QA_mem;--sortie µp
